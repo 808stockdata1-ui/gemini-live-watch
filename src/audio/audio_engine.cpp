@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "board_config.h"
+#include "es7210.h"
 
 extern "C" {
 #include "es8311.h"
@@ -12,6 +13,7 @@ extern "C" {
 
 namespace {
 I2SClass gI2s;
+CodecES7210 gEs7210;
 
 float computeRmsNormalized(const int16_t* samples, size_t count) {
   if (count == 0) return 0.0f;
@@ -50,7 +52,7 @@ bool AudioEngine::begin() {
     xQueueSend(micFreeQueue_, &ptr, 0);
   }
 
-  // Configure full-duplex I2S bus (matches Waveshare 08_ES8311.ino pinout)
+  // Configure full-duplex I2S bus (shared MCLK/BCLK/WS for ES8311 TX and ES7210 RX)
   gI2s.setPins(I2S_BCLK_PIN, I2S_WS_PIN, I2S_DOUT_PIN, I2S_DIN_PIN, I2S_MCLK_PIN);
   if (!gI2s.begin(I2S_MODE_STD, AUDIO_I2S_RATE_HZ, I2S_DATA_BIT_WIDTH_16BIT,
                   I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
@@ -62,7 +64,7 @@ bool AudioEngine::begin() {
   pinMode(AUDIO_PA_PIN, OUTPUT);
   digitalWrite(AUDIO_PA_PIN, HIGH);
 
-  // Initialize ES8311 codec over shared I2C port 0
+  // 1. Initialize ES8311 DAC codec for speaker output over shared I2C port 0
   es8311_handle_t handle = es8311_create(I2C_PORT_NUM, ES8311_ADDRRES_0);
   if (!handle) {
     Serial.println("[Audio] es8311_create failed");
@@ -83,16 +85,25 @@ bool AudioEngine::begin() {
     return false;
   }
   es8311_sample_frequency_config(handle, clkCfg.mclk_frequency, clkCfg.sample_frequency);
-  es8311_microphone_config(handle, false);  // Analog onboard mic
   volume_ = AUDIO_DEFAULT_VOLUME;
   es8311_voice_volume_set(handle, volume_, nullptr);
-  es8311_microphone_gain_set(handle, static_cast<es8311_mic_gain_t>(AUDIO_DEFAULT_MIC_GAIN));
+
+  // 2. Initialize ES7210 dual-microphone ADC (Waveshare 2.06" SKU 31957 routes dual mics
+  //    through ES7210 at 0x40 onto I2S_DIN GPIO 42). Falls back to ES8311 mic if absent.
+  if (gEs7210.begin(ES7210_I2C_ADDR, AUDIO_ES7210_MIC_GAIN)) {
+    Serial.printf("[Audio] ES7210 dual-mic ADC ready @ 0x%02X (MIC1+MIC2, gain step %d)\n",
+                  ES7210_I2C_ADDR, AUDIO_ES7210_MIC_GAIN);
+  } else {
+    Serial.println("[Audio] ES7210 not detected; falling back to ES8311 analog mic");
+    es8311_microphone_config(handle, false);
+    es8311_microphone_gain_set(handle, static_cast<es8311_mic_gain_t>(AUDIO_DEFAULT_MIC_GAIN));
+  }
 
   // Pin audio I/O tasks to Core 1 so Wi-Fi/TLS (Core 0) never starves I2S DMA
   xTaskCreatePinnedToCore(txTaskEntry, "audio_tx", 4096, this, 4, nullptr, 1);
   xTaskCreatePinnedToCore(rxTaskEntry, "audio_rx", 4096, this, 3, nullptr, 1);
 
-  Serial.printf("[Audio] ES8311 + I2S ready @ %d Hz (mic->16kHz, spk=24kHz)\n",
+  Serial.printf("[Audio] Audio engine ready @ %d Hz (mic->16kHz, spk=24kHz)\n",
                 AUDIO_I2S_RATE_HZ);
   return true;
 }

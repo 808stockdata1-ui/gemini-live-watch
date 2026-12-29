@@ -24,19 +24,26 @@ bool TouchFT3168::begin(uint8_t addr, int8_t rstPin, int8_t intPin) {
     pinMode(intPin, INPUT_PULLUP);
   }
 
-  // Probe device on I2C bus
+  // Probe FT3168 (0x38) first; if absent, probe CST820B revision (0x15)
   uint8_t chipId = 0;
-  if (!readRegs(kRegDeviceId, &chipId, 1)) {
-    initialized_ = false;
-    return false;
+  if (readRegs(kRegDeviceId, &chipId, 1)) {
+    // FT3168 detected: enable monitor power mode (matches Waveshare Arduino_FT3x68)
+    writeReg(kRegPowerMode, 0x01);
+    delay(20);
+    initialized_ = true;
+    return true;
   }
 
-  // Put FT3168 in monitor power mode (matches Waveshare Arduino_FT3x68 init)
-  writeReg(kRegPowerMode, 0x01);
-  delay(20);
+  // Fallback check for CST820B touch controller revision (0x15)
+  addr_ = 0x15;
+  Wire.beginTransmission(addr_);
+  if (Wire.endTransmission() == 0) {
+    initialized_ = true;
+    return true;
+  }
 
-  initialized_ = true;
-  return true;
+  initialized_ = false;
+  return false;
 }
 
 TouchPoint TouchFT3168::read() {
