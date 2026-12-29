@@ -100,8 +100,8 @@ bool AudioEngine::begin() {
   }
 
   // Pin audio I/O tasks to Core 1 so Wi-Fi/TLS (Core 0) never starves I2S DMA
-  xTaskCreatePinnedToCore(txTaskEntry, "audio_tx", 4096, this, 4, nullptr, 1);
-  xTaskCreatePinnedToCore(rxTaskEntry, "audio_rx", 4096, this, 3, nullptr, 1);
+  xTaskCreatePinnedToCore(txTaskEntry, "audio_tx", 8192, this, 4, nullptr, 1);
+  xTaskCreatePinnedToCore(rxTaskEntry, "audio_rx", 8192, this, 3, nullptr, 1);
 
   Serial.printf("[Audio] Audio engine ready @ %d Hz (mic->16kHz, spk=24kHz)\n",
                 AUDIO_I2S_RATE_HZ);
@@ -195,8 +195,14 @@ void AudioEngine::rxTaskEntry(void* arg) {
 void AudioEngine::txTaskLoop() {
   // 20 ms frame @ 24 kHz mono = 480 samples -> 960 stereo int16 samples
   constexpr size_t kFrameMono = 480;
-  int16_t monoBuf[kFrameMono];
-  int16_t stereoBuf[kFrameMono * 2];
+  constexpr size_t kStereoBytes = kFrameMono * 2 * sizeof(int16_t);
+  int16_t* monoBuf = static_cast<int16_t*>(malloc(kFrameMono * sizeof(int16_t)));
+  int16_t* stereoBuf = static_cast<int16_t*>(malloc(kStereoBytes));
+  if (!monoBuf || !stereoBuf) {
+    Serial.println("[Audio] txTaskLoop buffer alloc failed");
+    vTaskDelete(nullptr);
+    return;
+  }
 
   while (true) {
     size_t popped = 0;
@@ -221,11 +227,11 @@ void AudioEngine::txTaskLoop() {
       if (popped < kFrameMono) {
         memset(&stereoBuf[popped * 2], 0, (kFrameMono - popped) * 2 * sizeof(int16_t));
       }
-      gI2s.write(reinterpret_cast<const uint8_t*>(stereoBuf), sizeof(stereoBuf));
+      gI2s.write(reinterpret_cast<const uint8_t*>(stereoBuf), kStereoBytes);
     } else {
       spkLevel_ *= 0.8f;
-      memset(stereoBuf, 0, sizeof(stereoBuf));
-      gI2s.write(reinterpret_cast<const uint8_t*>(stereoBuf), sizeof(stereoBuf));
+      memset(stereoBuf, 0, kStereoBytes);
+      gI2s.write(reinterpret_cast<const uint8_t*>(stereoBuf), kStereoBytes);
     }
   }
 }
@@ -234,22 +240,28 @@ void AudioEngine::rxTaskLoop() {
   // Read 30 ms @ 24 kHz stereo = 720 stereo frames (2880 bytes)
   // Downsample 3:2 (24 kHz -> 16 kHz) => 480 mono samples per read.
   constexpr size_t kReadFrames24k = 720;  // Must be multiple of 3
-  int16_t stereoRx[kReadFrames24k * 2];
-  int16_t mono24k[kReadFrames24k];
+  constexpr size_t kStereoRxBytes = kReadFrames24k * 2 * sizeof(int16_t);
+  int16_t* stereoRx = static_cast<int16_t*>(malloc(kStereoRxBytes));
+  int16_t* mono24k = static_cast<int16_t*>(malloc(kReadFrames24k * sizeof(int16_t)));
+  if (!stereoRx || !mono24k) {
+    Serial.println("[Audio] rxTaskLoop buffer alloc failed");
+    vTaskDelete(nullptr);
+    return;
+  }
 
   MicChunk* activeChunk = nullptr;
   size_t activeFill = 0;
 
   while (true) {
     const size_t bytesRead =
-        gI2s.readBytes(reinterpret_cast<char*>(stereoRx), sizeof(stereoRx));
+        gI2s.readBytes(reinterpret_cast<char*>(stereoRx), kStereoRxBytes);
     const size_t frames = bytesRead / (2 * sizeof(int16_t));
     if (frames < 3) {
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
 
-    // Mix stereo I2S RX to mono 24 kHz
+    // Mix stereo I2S RX (ES7210 MIC1=L, MIC2=R) to mono 24 kHz
     for (size_t i = 0; i < frames; ++i) {
       const int32_t l = stereoRx[i * 2];
       const int32_t r = stereoRx[i * 2 + 1];

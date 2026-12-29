@@ -77,6 +77,7 @@ bool WatchUI::begin() {
     return false;
   }
 
+  static_cast<Arduino_CO5300*>(gPanel)->setBrightness(220);
   gCanvas->fillScreen(kColBg);
   gCanvas->flush();
   return true;
