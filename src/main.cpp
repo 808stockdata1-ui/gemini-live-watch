@@ -31,6 +31,84 @@ uint32_t gLastWifiCheckMs = 0;
 uint32_t gLastPmuReadMs = 0;
 uint32_t gLastUiDrawMs = 0;
 
+// Manual Wi-Fi switch state (-1 = AUTO via WiFiMulti across all saved networks)
+int gManualWifiIndex = -1;
+uint32_t gManualWifiStartMs = 0;
+
+String normalizeSsidForCompare(const char* raw) {
+  String s = raw ? raw : "";
+  // Treat iOS curly apostrophe (UTF-8 E2 80 99) and ASCII ' as identical
+  s.replace("\xE2\x80\x99", "'");
+  return s;
+}
+
+void rebuildWifiMulti(int onlyIndex) {
+  gWifiMulti.APlistClean();
+  if (onlyIndex >= 0 && onlyIndex < static_cast<int>(WIFI_NETWORK_COUNT)) {
+    const String targetNorm = normalizeSsidForCompare(WIFI_NETWORKS[onlyIndex].ssid);
+    for (size_t i = 0; i < WIFI_NETWORK_COUNT; ++i) {
+      if (WIFI_NETWORKS[i].ssid && WIFI_NETWORKS[i].ssid[0] != '\0' &&
+          normalizeSsidForCompare(WIFI_NETWORKS[i].ssid) == targetNorm) {
+        gWifiMulti.addAP(WIFI_NETWORKS[i].ssid, WIFI_NETWORKS[i].password);
+      }
+    }
+  } else {
+    for (size_t i = 0; i < WIFI_NETWORK_COUNT; ++i) {
+      if (WIFI_NETWORKS[i].ssid && WIFI_NETWORKS[i].ssid[0] != '\0') {
+        gWifiMulti.addAP(WIFI_NETWORKS[i].ssid, WIFI_NETWORKS[i].password);
+      }
+    }
+  }
+}
+
+void switchToNextWifiNetwork() {
+  if (WIFI_NETWORK_COUNT <= 1) {
+    gUiModel.statusNote = "Add Home Wi-Fi in secrets.h to switch";
+    return;
+  }
+
+  // Find current logical network name so we jump to a DIFFERENT network
+  const String curNorm =
+      (WiFi.status() == WL_CONNECTED)
+          ? normalizeSsidForCompare(WiFi.SSID().c_str())
+          : ((gManualWifiIndex >= 0 &&
+              gManualWifiIndex < static_cast<int>(WIFI_NETWORK_COUNT))
+                 ? normalizeSsidForCompare(WIFI_NETWORKS[gManualWifiIndex].ssid)
+                 : "");
+
+  int startIdx = (gManualWifiIndex >= 0) ? (gManualWifiIndex + 1) : 0;
+  int nextIdx = -1;
+  for (size_t step = 0; step < WIFI_NETWORK_COUNT; ++step) {
+    const int idx = (startIdx + static_cast<int>(step)) % static_cast<int>(WIFI_NETWORK_COUNT);
+    if (!WIFI_NETWORKS[idx].ssid || WIFI_NETWORKS[idx].ssid[0] == '\0') continue;
+    if (normalizeSsidForCompare(WIFI_NETWORKS[idx].ssid) != curNorm) {
+      nextIdx = idx;
+      break;
+    }
+  }
+
+  if (nextIdx < 0) {
+    gUiModel.statusNote = "Only 1 Wi-Fi configured in secrets.h";
+    return;
+  }
+
+  gAudio.setMicStreaming(false);
+  gAudio.clearPlayback();
+  gGemini.disconnect(false);
+  WiFi.disconnect(true, false);
+
+  gManualWifiIndex = nextIdx;
+  gManualWifiStartMs = millis();
+  gUiModel.wifiConnected = false;
+  gUiModel.wifiSsid = WIFI_NETWORKS[nextIdx].ssid;
+  gUiModel.state = WatchUiState::WIFI_CONNECTING;
+  gUiModel.statusNote = String("Switching to ") + WIFI_NETWORKS[nextIdx].ssid + "...";
+  Serial.printf("[WiFi] Switching to %s\n", WIFI_NETWORKS[nextIdx].ssid);
+
+  rebuildWifiMulti(nextIdx);
+  gLastWifiCheckMs = 0;  // Trigger immediate connect attempt
+}
+
 void startListening() {
   if (!gGemini.isReady()) {
     gUiModel.state = WatchUiState::SESSION_CONNECTING;
@@ -188,15 +266,30 @@ void pollWifi() {
     return;
   }
 
-  // Not connected: scan & join Home Wi-Fi or Phone Hotspot automatically
+  // If a manual target network wasn't found within 12s, fall back to AUTO across all saved networks
+  if (gManualWifiIndex >= 0 && (now - gManualWifiStartMs) > 12000) {
+    Serial.println("[WiFi] Target network unavailable; returning to auto-roam");
+    gManualWifiIndex = -1;
+    rebuildWifiMulti(-1);
+  }
+
+  // Not connected: scan & join saved network(s)
   if (gUiModel.wifiConnected) {
     Serial.println("[WiFi] Connection lost; searching saved networks...");
     gUiModel.wifiConnected = false;
     gAudio.setMicStreaming(false);
     gGemini.disconnect(false);
+    if (gManualWifiIndex >= 0) {
+      gManualWifiIndex = -1;
+      rebuildWifiMulti(-1);
+    }
   }
   gUiModel.state = WatchUiState::WIFI_CONNECTING;
-  gUiModel.statusNote = "Joining Home Wi-Fi or Phone Hotspot...";
+  if (gManualWifiIndex >= 0 && gManualWifiIndex < static_cast<int>(WIFI_NETWORK_COUNT)) {
+    gUiModel.statusNote = String("Joining ") + WIFI_NETWORKS[gManualWifiIndex].ssid + "...";
+  } else {
+    gUiModel.statusNote = "Joining Home Wi-Fi or Phone Hotspot...";
+  }
   gWifiMulti.run(4000);
 }
 
@@ -208,6 +301,9 @@ void pollInputs() {
     gActiveTouchHit = gUi.hitTest(pt.x, pt.y);
 
     switch (gActiveTouchHit) {
+      case UiButtonHit::WIFI_BAR:
+        switchToNextWifiNetwork();
+        break;
       case UiButtonHit::ORB:
         handleOrbTapOrPress(true);
         break;

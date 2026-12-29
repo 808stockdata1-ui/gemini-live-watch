@@ -19,6 +19,7 @@ enum class TalkMode {
 
 enum class UiButtonHit {
   NONE,
+  WIFI_BAR,
   ORB,
   MODE_BTN,
   VOL_BTN,

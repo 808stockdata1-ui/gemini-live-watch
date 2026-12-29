@@ -311,6 +311,11 @@ void WatchUI::drawWrappedText(const String& text,
 }
 
 UiButtonHit WatchUI::hitTest(int16_t x, int16_t y) const {
+  // Top status bar: tap to switch between saved Wi-Fi networks (Home <-> Hotspot)
+  if (y >= 0 && y <= 60) {
+    return UiButtonHit::WIFI_BAR;
+  }
+
   // Bottom bar buttons
   if (y >= kBtnY - 8 && y <= kBtnY + kBtnH + 10) {
     if (x >= kBtn1X && x <= kBtn1X + kBtn1W) return UiButtonHit::MODE_BTN;
