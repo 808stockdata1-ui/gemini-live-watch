@@ -86,7 +86,11 @@ bool GeminiLiveClient::startNewSession() {
 
   if (!createInteractionRest()) {
     state_ = LiveConnState::ERROR;
-    nextReconnectMs_ = millis() + 5000;
+    // Do not spam-retry non-retriable auth/billing errors (400/401/402/403)
+    if (lastError_.indexOf("402") < 0 && lastError_.indexOf("401") < 0 &&
+        lastError_.indexOf("403") < 0) {
+      nextReconnectMs_ = millis() + 5000;
+    }
     if (onError_) onError_(lastError_.c_str());
     return false;
   }
@@ -195,9 +199,10 @@ void GeminiLiveClient::connectWebSocket() {
   state_ = LiveConnState::CONNECTING_WS;
   rxLen_ = 0;
 
+  // Omit default "arduino" subprotocol so the upgrade matches Google's Live endpoint cleanly
+  ws_.beginSSL(kGeminiHost, kGeminiPort, kLiveWsPath, "", "");
   String extraHeaders = "x-goog-api-key: " + apiKey_;
   ws_.setExtraHeaders(extraHeaders.c_str());
-  ws_.beginSSL(kGeminiHost, kGeminiPort, kLiveWsPath);
   Serial.println("[Gemini] Connecting WSS /v1beta/interactions/live...");
 }
 
@@ -281,11 +286,15 @@ void GeminiLiveClient::onWsEvent(WStype_t type, uint8_t* payload, size_t length)
       }
       break;
 
+    // Gemini Live Interactions server sends UTF-8 JSON inside binary WS frames (opcode 0x2)
+    // as well as text frames (opcode 0x1), so handle both identically.
     case WStype_TEXT:
+    case WStype_BIN:
       handleServerFrame(reinterpret_cast<const char*>(payload), length);
       break;
 
     case WStype_FRAGMENT_TEXT_START:
+    case WStype_FRAGMENT_BIN_START:
       rxLen_ = 0;
       if (length < kRxBufCapacity) {
         memcpy(rxBuf_, payload, length);
@@ -356,6 +365,9 @@ void GeminiLiveClient::handleSingleEvent(const void* eventObjPtr) {
   const JsonObject& ev = *static_cast<const JsonObject*>(eventObjPtr);
   const char* eventType = ev["event_type"] | "";
   if (eventType[0] == '\0') return;
+  if (strcmp(eventType, "output.audio.append") != 0) {
+    Serial.printf("[Gemini] <- %s\n", eventType);
+  }
 
   if (strcmp(eventType, "interaction.connected") == 0 ||
       strcmp(eventType, "interaction.created") == 0) {
